@@ -1,6 +1,6 @@
 [package]
 name = "parakeet-rs"
-version = "0.4.1"
+version = "0.4.4"
 edition = "2024"
 authors = ["altunenes"]
 description = "Fast ASR & Speaker Diarization with NVIDIA Parakeet via ONNX"
@@ -36,6 +36,11 @@ name = "streaming-diarization"
 path = "examples/streaming_diarization.rs"
 
 [[example]]
+name = "multitalker_tdt"
+path = "examples/multitalker_tdt.rs"
+required-features = ["ort", "sortformer"]
+
+[[example]]
 name = "shared_model"
 path = "examples/shared_model.rs"
 required-features = ["ort"]
@@ -61,7 +66,7 @@ path = "examples/cohere.rs"
 required-features = ["cohere"]
 
 [dependencies]
-ort = { version = "=2.0.0-rc.14", default-features = false, features = ["std", "ndarray"], optional = true }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray"], optional = true }
 # Pinned: src/burn_backend/generated is generated for this exact version.
 # Keep burn's default features, it is much slower without them.
 burn = { version = "=0.22.0", features = ["flex"], optional = true }
