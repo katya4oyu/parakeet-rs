@@ -23,7 +23,7 @@ use crate::error::{Error, Result};
 use crate::execution::ModelConfig;
 #[cfg(feature = "ort")]
 use crate::tensor_utils::extract_3d_f32;
-use ndarray::{s, Array1, Array2, Array3, Axis};
+use ndarray::{s, Array1, Array2, Array3, ArrayView3, Axis};
 #[cfg(feature = "ort")]
 use ort::session::Session;
 use realfft::RealFftPlanner;
@@ -275,6 +275,31 @@ pub fn graph_window(session: &Session) -> Option<StreamingWindow> {
     Some((dim("chunk")?, dim("spkcache")?, dim("fifo")?))
 }
 
+/// What one model step returns, as the ONNX graph's outputs: 80 ms predictions over the packed
+/// `[spkcache, fifo, chunk]` frames `(1, frames, NUM_SPEAKERS)`, the same at 10 ms
+/// `(1, frames * 8, NUM_SPEAKERS)`, and the chunk's pre-encode embeddings `(1, chunk frames, EMB_DIM)`.
+/// Only the valid frames are read: the speaker cache's, then the FIFO's, then the chunk's.
+pub struct StepOutput {
+    pub preds_diar: Array3<f32>,
+    pub preds_hires: Array3<f32>,
+    pub chunk_embs: Array3<f32>,
+}
+
+/// The model of one streaming step, run by the caller (for example on Core ML) while this crate
+/// keeps the mel features and NeMo's streaming_update.
+pub trait StepModel: Send + Sync {
+    /// `chunk` is `(1, mel frames, 128)` with `current_len` valid frames (zeros after them);
+    /// `spkcache` and `fifo` hold only their valid frames, `(1, 0..spkcache_len, EMB_DIM)` and
+    /// `(1, 0..fifo_len, EMB_DIM)`.
+    fn run(
+        &mut self,
+        chunk: ArrayView3<f32>,
+        current_len: usize,
+        spkcache: ArrayView3<f32>,
+        fifo: ArrayView3<f32>,
+    ) -> Result<StepOutput>;
+}
+
 /// Streaming Sortformer speaker diarization engine
 pub struct Sortformer {
     backend: Backend,
@@ -309,6 +334,7 @@ enum Backend {
     Ort(Session),
     #[cfg(feature = "burn")]
     Burn(Box<SortformerModel>),
+    Step(Box<dyn StepModel>),
 }
 
 impl Sortformer {
@@ -373,6 +399,7 @@ impl Sortformer {
             Backend::Ort(session) => graph_window(session).is_some(),
             #[cfg(feature = "burn")]
             Backend::Burn(_) => false,
+            Backend::Step(_) => false,
         };
         let mut instance = Self {
             backend,
@@ -395,6 +422,39 @@ impl Sortformer {
             mel_basis,
         };
         instance.reset_state();
+        Ok(instance)
+    }
+
+    /// An instance whose model steps run in `model`, with the silence embedding the model was
+    /// trained with (`learnable_sil_emb`, EMB_DIM values) and the streaming parameters to use.
+    pub fn with_step_model(
+        model: Box<dyn StepModel>,
+        sil_emb: Vec<f32>,
+        profile: StreamingProfile,
+        config: DiarizationConfig,
+    ) -> Result<Self> {
+        let mut instance = Self {
+            backend: Backend::Step(model),
+            #[cfg(feature = "ort")]
+            router: None,
+            pinned: false,
+            config,
+            chunk_len: CHUNK_LEN,
+            fifo_len: FIFO_LEN,
+            spkcache_len: SPKCACHE_LEN,
+            right_context: RIGHT_CONTEXT,
+            spkcache_update_period: SPKCACHE_UPDATE_PERIOD,
+            sil_emb: Array1::zeros(EMB_DIM),
+            spkcache: Array3::zeros((1, 0, EMB_DIM)),
+            spkcache_preds: None,
+            fifo: Array3::zeros((1, 0, EMB_DIM)),
+            fifo_preds: Array3::zeros((1, 0, NUM_SPEAKERS)),
+            audio_buffer: Vec::new(),
+            elapsed_samples: 0,
+            mel_basis: crate::audio::create_mel_filterbank(N_FFT, N_MELS, SAMPLE_RATE).mapv(to_bf16),
+        };
+        instance.set_silence_embedding(sil_emb)?;
+        instance.set_profile(profile)?;
         Ok(instance)
     }
 
@@ -454,6 +514,9 @@ impl Sortformer {
             #[cfg(feature = "burn")]
             Backend::Burn(_) => {
                 panic!("this Sortformer runs on burn and has no ONNX Runtime session")
+            }
+            Backend::Step(_) => {
+                panic!("this Sortformer runs a caller's StepModel and has no ONNX Runtime session")
             }
         }
     }
@@ -911,6 +974,15 @@ impl Sortformer {
             }
             #[cfg(feature = "burn")]
             Backend::Burn(model) => {
+                let step = model.run(
+                    chunk_feat.view(),
+                    current_len,
+                    spkcache_ref.view(),
+                    fifo_ref.view(),
+                )?;
+                (step.preds_diar, step.preds_hires, step.chunk_embs)
+            }
+            Backend::Step(model) => {
                 let step = model.run(
                     chunk_feat.view(),
                     current_len,
